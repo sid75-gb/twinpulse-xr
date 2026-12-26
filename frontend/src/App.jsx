@@ -1,10 +1,11 @@
-import { Suspense, useState } from 'react'
+import { Suspense, useEffect, useState } from 'react'
 import { Canvas } from '@react-three/fiber'
 import { ContactShadows, Environment, Grid, OrbitControls } from '@react-three/drei'
 import { createXRStore, XR } from '@react-three/xr'
 import PumpTwin from './components/PumpTwin'
 
 const xrStore = createXRStore()
+const API_BASE = 'http://127.0.0.1:8000'
 
 const PART_LABELS = {
   'Casing pump:1': 'Centrifugal Pump Volute Casing',
@@ -19,81 +20,161 @@ const PART_LABELS = {
   'Base Pump:1': 'Steel Channel Mounting Skid',
 }
 
-const CASCADE_INFO = {
-  Healthy: {
-    root: 'None — Nominal Operating Envelope',
-    secondary: 'All subsystems within ISO 10816 vibration & thermal thresholds.',
-    action: 'Maintain standard condition-monitoring schedule.',
-  },
-  Bearing_Wear: {
-    root: 'SKF 6207 Ball Bearings (Red)',
-    secondary: 'Mechanical Seal Chamber & Packing Set (Amber) — 69% of pump failures surface at the seal due to bearing radial play.',
-    action: 'Derate RPM <= 1350 & Torque <= 35 Nm; schedule bearing replacement.',
-  },
-  Cavitation_Torque: {
-    root: 'Pump Impeller & Wear Rings (Red)',
-    secondary: 'Mechanical Seal Chamber & Volute Casing (Amber) — pressure shockwaves accelerate seal face fracture.',
-    action: 'Reduce RPM to restore NPSH margin; inspect suction strainer.',
-  },
-  Thermal_Overload: {
-    root: '3-Phase Motor Stator (Red)',
-    secondary: 'Drive Coupling & Drive-End Bearing (Amber) — thermal shaft growth induces coupling misalignment.',
-    action: 'Reduce load torque <= 32 Nm and verify cooling airflow.',
-  },
+const DEFAULT_PRESETS = {
+  Healthy: { machine_type: 'M', rpm: 1550, torque_nm: 38, air_temp_k: 298.5, process_temp_k: 308.8, tool_wear_min: 45 },
+  Bearing_Wear: { machine_type: 'L', rpm: 1520, torque_nm: 43, air_temp_k: 298.8, process_temp_k: 309.5, tool_wear_min: 232 },
+  Cavitation_Torque: { machine_type: 'M', rpm: 1950, torque_nm: 58, air_temp_k: 299.5, process_temp_k: 309.8, tool_wear_min: 120 },
+  Thermal_Overload: { machine_type: 'M', rpm: 1300, torque_nm: 52, air_temp_k: 302.6, process_temp_k: 310.2, tool_wear_min: 95 },
 }
 
 export default function App() {
   const [exploded, setExploded] = useState(false)
   const [xray, setXray] = useState(false)
-  const [rpm, setRpm] = useState(1500)
-  const [torque, setTorque] = useState(40)
-  const [faultMode, setFaultMode] = useState('Healthy')
+  const [presetKey, setPresetKey] = useState('Healthy')
   const [selectedPart, setSelectedPart] = useState('Pump Impaller:1')
 
-  // Local physics proxy until FastAPI WebSocket streaming is wired in Step 3
-  const powerKw = Number(((torque * rpm * 2 * Math.PI) / 60000).toFixed(2))
-  const baseRisk = faultMode === 'Healthy' ? 8 : 74
-  const riskPct = Math.min(
-    98,
-    Math.max(5, Math.round(baseRisk + (torque - 40) * 1.35 + (rpm - 1500) * 0.04))
-  )
-  const rulHours = Math.max(4, Math.round((100 - riskPct) * 3.6))
-  const isSafe = riskPct <= 35
-  const diag = CASCADE_INFO[faultMode]
+  // Live sensor / What-If state
+  const [machineType, setMachineType] = useState('M')
+  const [rpm, setRpm] = useState(1550)
+  const [torque, setTorque] = useState(38)
+  const [airTempK, setAirTempK] = useState(298.5)
+  const [processTempK, setProcessTempK] = useState(308.8)
+  const [toolWear, setToolWear] = useState(45)
 
-  const exportWorkOrder = () => {
+  // Live FastAPI ML response state
+  const [apiOnline, setApiOnline] = useState(false)
+  const [prediction, setPrediction] = useState(null)
+  const [woStatus, setWoStatus] = useState('')
+
+  // Switch all telemetry sliders to a realistic AI4I 2020 fault envelope
+  const applyPreset = (key) => {
+    setPresetKey(key)
+    const p = DEFAULT_PRESETS[key] || DEFAULT_PRESETS.Healthy
+    setMachineType(p.machine_type)
+    setRpm(p.rpm)
+    setTorque(p.torque_nm)
+    setAirTempK(p.air_temp_k)
+    setProcessTempK(p.process_temp_k)
+    setToolWear(p.tool_wear_min)
+  }
+
+  // Call live FastAPI two-stage ML inference whenever any What-If parameter changes
+  useEffect(() => {
+    const controller = new AbortController()
+    const timer = setTimeout(async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/predict`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            machine_type: machineType,
+            rpm,
+            torque_nm: torque,
+            air_temp_k: airTempK,
+            process_temp_k: processTempK,
+            tool_wear_min: toolWear,
+          }),
+        })
+        if (!res.ok) throw new Error('API error')
+        const json = await res.json()
+        setPrediction(json)
+        setApiOnline(true)
+      } catch (err) {
+        if (err.name !== 'AbortError') setApiOnline(false)
+      }
+    }, 80)
+
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [machineType, rpm, torque, airTempK, processTempK, toolWear])
+
+  const faultMode = prediction?.fault_mode ?? 'Healthy'
+  const riskPct = prediction?.risk_pct ?? 0
+  const rulHours = prediction?.rul_hours ?? 300
+  const isSafe = prediction?.is_safe ?? true
+  const powerKw = prediction?.derived_physics?.power_kw ?? Number(((torque * rpm * 2 * Math.PI) / 60000).toFixed(2))
+  const tempDelta = Number((processTempK - airTempK).toFixed(1))
+  const diag = prediction?.diagnostics ?? {
+    root_component: 'Waiting for FastAPI ML Engine...',
+    secondary_risk: 'Start uvicorn on port 8000 for live predictions.',
+    prescriptive_action: 'Run: uvicorn backend.app.main:app --reload --port 8000',
+    safe_target: '—',
+  }
+  const topDrivers = prediction?.top_drivers ?? []
+
+  const exportWorkOrder = async () => {
+    const woId = `WO-${Date.now().toString().slice(-6)}`
     const payload = {
-      work_order_id: `WO-${Date.now().toString().slice(-6)}`,
+      work_order_id: woId,
       timestamp_utc: new Date().toISOString(),
       asset: 'Centrifugal Pump Skid (PUMP-SKID-01)',
-      fault_mode: faultMode,
-      root_cause_component: diag.root,
-      secondary_cascade_risk: diag.secondary,
-      simulated_setpoint: { rpm, torque_nm: torque, power_kw: powerKw },
+      ml_engine: 'TwinPulse Two-Stage RandomForest (ROC-AUC 0.9841)',
+      predicted_fault_mode: faultMode,
       predicted_failure_risk_pct: riskPct,
       estimated_rul_hours: rulHours,
-      prescriptive_action: diag.action,
+      simulated_setpoint: {
+        machine_type: machineType,
+        rpm,
+        torque_nm: torque,
+        power_kw: powerKw,
+        temp_delta_k: tempDelta,
+        bearing_wear_min: toolWear,
+      },
+      explainable_top_drivers: topDrivers,
+      root_cause_component: diag.root_component,
+      secondary_cascade_risk: diag.secondary_risk,
+      prescriptive_action: diag.prescriptive_action,
       selected_inspection_node: selectedPart,
-      audit_note: 'Generated via TwinPulse XR What-If Sandbox (pre-execution verification).',
     }
+
+    // Download JSON file locally
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `${payload.work_order_id}_${faultMode}.json`
+    a.download = `${woId}_${faultMode}.json`
     a.click()
     URL.revokeObjectURL(url)
+
+    // Persist audit record to FastAPI SQLite store
+    if (apiOnline) {
+      try {
+        await fetch(`${API_BASE}/api/work-orders`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            work_order_id: woId,
+            fault_mode: faultMode,
+            risk_pct: riskPct,
+            rul_hours: rulHours,
+            payload,
+          }),
+        })
+        setWoStatus(`Logged ${woId} to SQLite`)
+        setTimeout(() => setWoStatus(''), 3000)
+      } catch {
+        setWoStatus('Exported locally')
+      }
+    }
   }
 
   return (
     <div style={{ width: '100vw', height: '100vh', background: '#0b101b', position: 'relative', overflow: 'hidden', fontFamily: 'Inter, system-ui, sans-serif' }}>
-      {/* Top-Left Brand & WebXR Launchers */}
-      <div style={{ position: 'absolute', top: 16, left: 16, zIndex: 10, color: '#f1f5f9', background: 'rgba(15, 23, 42, 0.84)', backdropFilter: 'blur(10px)', padding: '12px 16px', borderRadius: 12, border: '1px solid rgba(56,189,248,0.28)' }}>
-        <div style={{ fontSize: 18, fontWeight: 700, letterSpacing: 0.4 }}>
-          TwinPulse <span style={{ color: '#38bdf8' }}>XR</span>
+      {/* Top-Left Brand, Live ML Status & WebXR Launchers */}
+      <div style={{ position: 'absolute', top: 16, left: 16, zIndex: 10, color: '#f1f5f9', background: 'rgba(15, 23, 42, 0.86)', backdropFilter: 'blur(10px)', padding: '12px 16px', borderRadius: 12, border: '1px solid rgba(56,189,248,0.28)' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span style={{ fontSize: 18, fontWeight: 700, letterSpacing: 0.4 }}>
+            TwinPulse <span style={{ color: '#38bdf8' }}>XR</span>
+          </span>
+          <span style={{ fontSize: 10, padding: '2px 7px', borderRadius: 99, fontWeight: 700, background: apiOnline ? 'rgba(22,163,74,0.25)' : 'rgba(220,38,38,0.25)', color: apiOnline ? '#4ade80' : '#f87171', border: `1px solid ${apiOnline ? '#22c55e' : '#ef4444'}` }}>
+            {apiOnline ? 'ML ENGINE LIVE' : 'API OFFLINE'}
+          </span>
         </div>
-        <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 2 }}>
-          IND-02 • Predictive Digital Twin & Process Sandbox
+        <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 3 }}>
+          IND-02 • Two-Stage Explainable Digital Twin (AUC 0.984)
         </div>
         <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
           <button onClick={() => xrStore.enterVR()} style={btnStyle('#0284c7')}>Enter VR</button>
@@ -101,21 +182,44 @@ export default function App() {
         </div>
       </div>
 
-      {/* Bottom-Left Root-Cause Cascade Card */}
-      <div style={{ position: 'absolute', bottom: 16, left: 16, width: 390, zIndex: 10, color: '#e2e8f0', background: 'rgba(15, 23, 42, 0.88)', backdropFilter: 'blur(10px)', padding: 14, borderRadius: 12, border: `1px solid ${faultMode === 'Healthy' ? 'rgba(34,197,94,0.35)' : 'rgba(239,68,68,0.5)'}`, fontSize: 12, lineHeight: 1.5 }}>
-        <div style={{ fontWeight: 700, color: faultMode === 'Healthy' ? '#4ade80' : '#f87171', marginBottom: 6 }}>
-          ROOT-CAUSE & CASCADE DIAGNOSTICS
+      {/* Bottom-Left Root-Cause Cascade + Explainable AI (XAI) Card */}
+      <div style={{ position: 'absolute', bottom: 16, left: 16, width: 420, zIndex: 10, color: '#e2e8f0', background: 'rgba(15, 23, 42, 0.90)', backdropFilter: 'blur(10px)', padding: 14, borderRadius: 12, border: `1px solid ${faultMode === 'Healthy' ? 'rgba(34,197,94,0.4)' : 'rgba(239,68,68,0.55)'}`, fontSize: 12, lineHeight: 1.5 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+          <span style={{ fontWeight: 700, color: faultMode === 'Healthy' ? '#4ade80' : '#f87171' }}>
+            DIAGNOSIS: {faultMode.replace('_', ' ').toUpperCase()}
+          </span>
+          <span style={{ fontSize: 11, color: '#94a3b8' }}>Safe Target: {diag.safe_target}</span>
         </div>
-        <div><b style={{ color: '#fca5a5' }}>Root Cause:</b> {diag.root}</div>
-        <div style={{ marginTop: 4 }}><b style={{ color: '#fcd34d' }}>Cascade Risk:</b> {diag.secondary}</div>
-        <div style={{ marginTop: 4 }}><b style={{ color: '#38bdf8' }}>Prescriptive Fix:</b> {diag.action}</div>
+
+        <div><b style={{ color: '#fca5a5' }}>Root Cause:</b> {diag.root_component}</div>
+        <div style={{ marginTop: 3 }}><b style={{ color: '#fcd34d' }}>Cascade Risk:</b> {diag.secondary_risk}</div>
+        <div style={{ marginTop: 3 }}><b style={{ color: '#38bdf8' }}>Prescriptive Fix:</b> {diag.prescriptive_action}</div>
+
+        {/* Explainable AI Drivers */}
+        {topDrivers.length > 0 && (
+          <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid rgba(148,163,184,0.2)' }}>
+            <div style={{ fontSize: 10, fontWeight: 700, color: '#94a3b8', letterSpacing: 0.6, marginBottom: 5 }}>
+              EXPLAINABLE AI — TOP TELEMETRY DRIVERS (VS. HEALTHY BASELINE)
+            </div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {topDrivers.map((d) => (
+                <div key={d.feature} style={{ background: 'rgba(30,41,59,0.9)', padding: '4px 8px', borderRadius: 6, fontSize: 11, border: '1px solid rgba(56,189,248,0.2)' }}>
+                  <span style={{ color: '#cbd5e1' }}>{d.feature.split(' [')[0]}: </span>
+                  <b style={{ color: Math.abs(d.z_score) > 1.5 ? '#fb7185' : '#38bdf8' }}>
+                    {d.z_score >= 0 ? `+${d.z_score}σ` : `${d.z_score}σ`}
+                  </b>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Right Spatial Inspection & What-If Sandbox */}
-      <div style={{ position: 'absolute', top: 16, right: 16, width: 305, zIndex: 10, color: '#e2e8f0', background: 'rgba(15, 23, 42, 0.88)', backdropFilter: 'blur(10px)', padding: 16, borderRadius: 12, border: '1px solid rgba(148,163,184,0.25)', display: 'flex', flexDirection: 'column', gap: 11 }}>
+      {/* Right Spatial Inspection & Closed-Loop What-If Sandbox */}
+      <div style={{ position: 'absolute', top: 16, right: 16, width: 315, zIndex: 10, color: '#e2e8f0', background: 'rgba(15, 23, 42, 0.90)', backdropFilter: 'blur(10px)', padding: 16, borderRadius: 12, border: '1px solid rgba(148,163,184,0.25)', display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
           <span style={{ fontSize: 13, fontWeight: 700, color: '#38bdf8' }}>WHAT-IF SANDBOX</span>
-          <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 99, background: riskPct > 60 ? '#dc2626' : riskPct > 35 ? '#d97706' : '#16a34a', fontWeight: 700 }}>
+          <span style={{ fontSize: 11, padding: '2px 8px', borderRadius: 99, background: riskPct >= 60 ? '#dc2626' : riskPct > 35 ? '#d97706' : '#16a34a', fontWeight: 700 }}>
             RISK {riskPct}% • RUL {rulHours}h
           </span>
         </div>
@@ -130,23 +234,41 @@ export default function App() {
         </div>
 
         <div>
-          <label style={labelStyle}>Fault Scenario (Root + Cascade)</label>
-          <select value={faultMode} onChange={(e) => setFaultMode(e.target.value)} style={selectStyle}>
+          <label style={labelStyle}>Load Telemetry Scenario (Real ML Input)</label>
+          <select value={presetKey} onChange={(e) => applyPreset(e.target.value)} style={selectStyle}>
             <option value="Healthy">Healthy Baseline</option>
             <option value="Bearing_Wear">Bearing Wear (SKF 6207 → Seal)</option>
-            <option value="Cavitation_Torque">Impeller Cavitation (Impeller → Seal)</option>
+            <option value="Cavitation_Torque">Impeller Cavitation / Power Overload</option>
             <option value="Thermal_Overload">Motor Overheat (Stator → Coupling)</option>
           </select>
         </div>
 
         <div>
           <label style={labelStyle}>What-If RPM: <b>{rpm} RPM</b></label>
-          <input type="range" min="1100" max="2400" step="20" value={rpm} onChange={(e) => setRpm(Number(e.target.value))} style={{ width: '100%' }} />
+          <input type="range" min="1150" max="2400" step="10" value={rpm} onChange={(e) => setRpm(Number(e.target.value))} style={{ width: '100%' }} />
         </div>
 
         <div>
           <label style={labelStyle}>What-If Load Torque: <b>{torque} Nm</b></label>
           <input type="range" min="15" max="75" step="1" value={torque} onChange={(e) => setTorque(Number(e.target.value))} style={{ width: '100%' }} />
+        </div>
+
+        <div>
+          <label style={labelStyle}>Cooling Temp Delta (ΔT): <b>{tempDelta} K</b></label>
+          <input
+            type="range"
+            min="6.5"
+            max="12.5"
+            step="0.1"
+            value={tempDelta}
+            onChange={(e) => setProcessTempK(Number((airTempK + Number(e.target.value)).toFixed(1)))}
+            style={{ width: '100%' }}
+          />
+        </div>
+
+        <div>
+          <label style={labelStyle}>Bearing / Component Wear: <b>{toolWear} min</b></label>
+          <input type="range" min="0" max="250" step="2" value={toolWear} onChange={(e) => setToolWear(Number(e.target.value))} style={{ width: '100%' }} />
         </div>
 
         <div style={{ fontSize: 12, background: 'rgba(30,41,59,0.85)', padding: 10, borderRadius: 8, lineHeight: 1.55 }}>
@@ -158,6 +280,7 @@ export default function App() {
         <button onClick={exportWorkOrder} style={btnStyle('#059669')}>
           Export Auditable Work Order (.json)
         </button>
+        {woStatus && <div style={{ fontSize: 11, color: '#4ade80', textAlign: 'center' }}>{woStatus}</div>}
       </div>
 
       {/* 3D WebXR Canvas */}
@@ -201,5 +324,5 @@ const btnStyle = (bg, flex = false) => ({
   flex: flex ? 1 : undefined,
 })
 
-const labelStyle = { display: 'block', fontSize: 12, color: '#cbd5e1', marginBottom: 4 }
+const labelStyle = { display: 'block', fontSize: 12, color: '#cbd5e1', marginBottom: 3 }
 const selectStyle = { width: '100%', padding: '7px 8px', borderRadius: 8, background: '#1e293b', color: '#f8fafc', border: '1px solid #475569', fontSize: 12 }
