@@ -3,8 +3,9 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import classification_report, f1_score, roc_auc_score
+from sklearn.metrics import brier_score_loss, classification_report, f1_score, roc_auc_score
 from sklearn.model_selection import train_test_split
 
 BASE_DIR = Path(__file__).resolve().parents[1]
@@ -60,9 +61,18 @@ def main():
         X, y_bin, y_mode, test_size=0.2, random_state=42, stratify=y_bin
     )
 
-    # Stage 1: Binary failure detector
-    bin_clf = RandomForestClassifier(
+    # Stage 1: Binary failure detector (base RF for tree-path XAI + Platt-calibrated RF for true probabilities)
+    base_bin_clf = RandomForestClassifier(
         n_estimators=150, max_depth=12, class_weight="balanced", random_state=42, n_jobs=-1
+    )
+    base_bin_clf.fit(X_tr, yb_tr)
+
+    bin_clf = CalibratedClassifierCV(
+        RandomForestClassifier(
+            n_estimators=150, max_depth=12, class_weight="balanced", random_state=42, n_jobs=-1
+        ),
+        method="sigmoid",
+        cv=3,
     )
     bin_clf.fit(X_tr, yb_tr)
 
@@ -70,6 +80,7 @@ def main():
     yb_pred = (yb_prob >= 0.5).astype(int)
     roc_auc = float(roc_auc_score(yb_te, yb_prob))
     f1 = float(f1_score(yb_te, yb_pred))
+    brier = float(brier_score_loss(yb_te, yb_prob))
 
     # Stage 2: Fault-mode classifier trained ONLY on failure rows
     fail_tr_mask = yb_tr == 1
@@ -94,8 +105,9 @@ def main():
     artifact = {
         "feature_cols": feature_cols,
         "binary_model": bin_clf,
+        "base_binary_model": base_bin_clf,
         "mode_model": mode_clf,
-        "feature_importances": dict(zip(feature_cols, bin_clf.feature_importances_.round(4))),
+        "feature_importances": dict(zip(feature_cols, base_bin_clf.feature_importances_.round(4))),
         "healthy_baseline": healthy_baseline,
     }
     joblib.dump(artifact, MODELS_DIR / "twinpulse_model.joblib")
@@ -105,6 +117,7 @@ def main():
         "failure_rate_pct": round(float(y_bin.mean() * 100), 2),
         "binary_roc_auc": round(roc_auc, 4),
         "binary_f1_score": round(f1, 4),
+        "brier_score": round(brier, 4),
         "top_features": sorted(
             artifact["feature_importances"].items(), key=lambda x: x[1], reverse=True
         )[:5],

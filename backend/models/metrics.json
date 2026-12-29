@@ -1,8 +1,9 @@
 {
   "dataset_rows": 10000,
   "failure_rate_pct": 3.39,
-  "binary_roc_auc": 0.9841,
-  "binary_f1_score": 0.8112,
+  "binary_roc_auc": 0.9806,
+  "binary_f1_score": 0.7826,
+  "brier_score": 0.011,
   "top_features": [
     [
       "Power_W",
