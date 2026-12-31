@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { useXR } from '@react-three/xr'
 import { useFrame } from '@react-three/fiber'
 import { Line, Text, useGLTF } from '@react-three/drei'
 import * as THREE from 'three'
@@ -145,6 +146,7 @@ export default function PumpTwin({
     faultMode = 'Healthy',
     twinScale = 1,
     twinYaw = 0,
+    showXrControls = false,
     selectedPart,
     selectedPartLabel,
     onSelectPart,
@@ -350,13 +352,19 @@ export default function PumpTwin({
         }
     }
 
+    const inXrSession = useXR((s) => s.mode === 'immersive-vr' || s.mode === 'immersive-ar')
+    const showControlPanel = inXrSession || showXrControls
     const statusColor = faultMode === 'Healthy' ? '#4ade80' : riskPct >= 60 ? '#f87171' : '#fbbf24'
     const cavitating = faultMode === 'Cavitation_Torque' || npshMarginM < 1.0
 
     return (
         <group>
             {/* Diegetic 3D spatial HUD visible inside VR/AR headsets as well as desktop */}
-            <group position={[0, 0.94, 0]}>
+            <group position={[0, 1.32, 0]}>
+                <mesh position={[0, selectedPartLabel ? -0.05 : -0.03, -0.012]}>
+                    <planeGeometry args={[1.38, selectedPartLabel ? 0.21 : 0.15]} />
+                    <meshBasicMaterial color="#0b101b" transparent opacity={0.78} side={THREE.DoubleSide} depthWrite={false} />
+                </mesh>
                 <Text
                     fontSize={0.052}
                     color={statusColor}
@@ -394,6 +402,7 @@ export default function PumpTwin({
             </group>
 
             {/* Diegetic 3D XR Control Panel for VR/AR hands & controllers */}
+            {showControlPanel && (
             <group position={[-0.96, 0.56, 0.24]} rotation={[0, 0.42, 0]}>
                 <mesh position={[0, -0.075, -0.015]}>
                     <boxGeometry args={[0.42, 0.96, 0.015]} />
@@ -501,6 +510,7 @@ export default function PumpTwin({
                     onClick={onExportWorkOrder}
                 />
             </group>
+            )}
 
             <group ref={assemblyRef}>
                 {/* Instanced laminar / cavitation flow ring */}

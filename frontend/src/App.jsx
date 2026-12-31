@@ -67,6 +67,8 @@ export default function App() {
   const [showWoDrawer, setShowWoDrawer] = useState(false)
   const [twinScale, setTwinScale] = useState(1)
   const [twinYaw, setTwinYaw] = useState(0)
+  const [showXrControls, setShowXrControls] = useState(false)
+  const [modelAuc, setModelAuc] = useState(0.9806)
 
   const appendHistory = (pred) => {
     setHistory((prev) => [...prev.slice(-29), { risk: pred.risk_pct ?? 0, power: pred.derived_physics?.power_kw ?? 0 }])
@@ -87,6 +89,13 @@ export default function App() {
       .then((res) => (res.ok ? res.json() : []))
       .then((rows) => {
         if (active && Array.isArray(rows)) setWorkOrders(rows)
+      })
+      .catch(() => {})
+    fetch(`${API_BASE}/health`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        const auc = data?.metrics?.binary_roc_auc
+        if (active && typeof auc === 'number') setModelAuc(auc)
       })
       .catch(() => {})
     return () => {
@@ -269,7 +278,7 @@ export default function App() {
       work_order_id: woId,
       timestamp_utc: new Date().toISOString(),
       asset: 'Centrifugal Pump Skid (PUMP-SKID-01)',
-      ml_engine: 'TwinPulse Two-Stage RandomForest (ROC-AUC 0.9841)',
+      ml_engine: `TwinPulse Two-Stage RandomForest (ROC-AUC ${modelAuc.toFixed(4)})`,
       predicted_fault_mode: faultMode,
       predicted_failure_risk_pct: riskPct,
       estimated_rul_hours: rulHours,
@@ -327,9 +336,9 @@ export default function App() {
           </span>
         </div>
         <div style={{ fontSize: 11, color: '#94a3b8', marginTop: 3 }}>
-          IND-02 • Two-Stage Explainable Digital Twin (AUC 0.984)
+          IND-02 • Two-Stage Explainable Digital Twin (AUC {modelAuc.toFixed(4)})
         </div>
-        <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
           <button onClick={() => xrStore.enterVR()} style={btnStyle('#0284c7')}>Enter VR</button>
           <button onClick={() => xrStore.enterAR()} style={btnStyle('#0f766e')}>Enter AR</button>
           <button
@@ -339,6 +348,12 @@ export default function App() {
             {liveStream ? '● Live Plant' : 'What-If Mode'}
           </button>
           <button onClick={resetTransform} style={btnStyle('#1e293b')}>Reset 3D</button>
+          <button
+            onClick={() => setShowXrControls((v) => !v)}
+            style={btnStyle(showXrControls ? '#2563eb' : '#1e293b')}
+          >
+            {showXrControls ? 'Hide 3D Controls' : '3D Controls'}
+          </button>
         </div>
       </div>
 
@@ -588,6 +603,7 @@ export default function App() {
 
           <Suspense fallback={null}>
             <PumpTwin
+              showXrControls={showXrControls}
               rpm={rpm}
               torque={torque}
               powerKw={powerKw}
